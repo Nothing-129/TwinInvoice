@@ -343,14 +343,14 @@
       <div class="drop" id="dropZone">
         <div class="import-copy">
           <strong>选择发票文件或文件夹</strong>
-          支持 PDF、PNG、JPG、WEBP；选择文件夹时会递归读取子文件夹。
+          支持 PDF、OFD、PNG、JPG、WEBP；选择文件夹时会递归读取子文件夹。
           <div class="import-actions">
             <button id="fileSelectBtn" type="button">选择文件（可多选）</button>
             <button id="folderSelectBtn" class="secondary" type="button">选择文件夹</button>
           </div>
         </div>
       </div>
-      <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" multiple hidden>
+      <input id="fileInput" type="file" accept=".pdf,.ofd,.png,.jpg,.jpeg,.webp" multiple hidden>
       <input id="folderInput" type="file" webkitdirectory multiple hidden>
 
       <div class="toolbar">
@@ -382,14 +382,18 @@
   </main>
 
   <script src="./vendor/pdfjs/pdf.min.js"></script>
+  <script src="./vendor/ofd/ofd.umd.min.js"></script>
   <script>
+    normalizeArrayPipelineProperty();
+
     const PDFJS_WORKER_URL = "./vendor/pdfjs/pdf.worker.min.js";
     const HALF_A4_RATIO = 210 / (297 / 2);
     const A4_WIDTH_PT = 595.28;
     const A4_HEIGHT_PT = 841.89;
     const PDF_CANVAS_WIDTH = 1240;
     const PDF_CANVAS_HEIGHT = 1754;
-    const SUPPORTED = new Set(["pdf", "png", "jpg", "jpeg", "webp"]);
+    const OFD_RENDER_WIDTH = 1240;
+    const SUPPORTED = new Set(["pdf", "ofd", "png", "jpg", "jpeg", "webp"]);
 
     const dropZone = document.getElementById("dropZone");
     const fileSelectBtn = document.getElementById("fileSelectBtn");
@@ -407,13 +411,28 @@
     const warnCountEl = document.getElementById("warnCount");
 
     let pdfjsLibPromise = null;
+    let invoiceFiles = [];
     let invoicePages = [];
     let printSheets = [];
 
+    function normalizeArrayPipelineProperty() {
+      const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, "pipeline");
+      if (!descriptor || !descriptor.enumerable) {
+        return;
+      }
+
+      Object.defineProperty(Array.prototype, "pipeline", {
+        value: descriptor.value,
+        writable: descriptor.writable,
+        configurable: descriptor.configurable,
+        enumerable: false
+      });
+    }
+
     fileSelectBtn.addEventListener("click", () => fileInput.click());
     folderSelectBtn.addEventListener("click", () => folderInput.click());
-    fileInput.addEventListener("change", () => processFiles([...fileInput.files]));
-    folderInput.addEventListener("change", () => processFiles([...folderInput.files]));
+    fileInput.addEventListener("change", () => appendFiles([...fileInput.files]));
+    folderInput.addEventListener("change", () => appendFiles([...folderInput.files]));
 
     dropZone.addEventListener("dragover", event => {
       event.preventDefault();
@@ -429,7 +448,7 @@
       dropZone.classList.remove("dragover");
 
       const files = await readDroppedItems(event.dataTransfer);
-      processFiles(files);
+      appendFiles(files);
     });
 
     printBtn.addEventListener("click", () => window.print());
@@ -485,17 +504,38 @@
       }
     }
 
-    async function processFiles(files) {
-      reset();
-
-      const invoiceFiles = files
+    async function appendFiles(files) {
+      const nextFiles = files
         .filter(file => SUPPORTED.has(extensionOf(file.name)))
-        .sort((a, b) => displayPath(a).localeCompare(displayPath(b), "zh-CN", { numeric: true }));
+        .filter(file => !invoiceFiles.some(existing => fileKey(existing) === fileKey(file)));
 
-      if (!invoiceFiles.length) {
-        statusEl.textContent = "没有找到 PDF 或图片发票。";
+      fileInput.value = "";
+      folderInput.value = "";
+
+      if (!nextFiles.length) {
+        statusEl.textContent = invoiceFiles.length
+          ? "没有找到新的 PDF、OFD 或图片发票。"
+          : "没有找到 PDF、OFD 或图片发票。";
         return;
       }
+
+      invoiceFiles = invoiceFiles.concat(sortFiles(nextFiles));
+      await processFiles();
+    }
+
+    function sortFiles(files) {
+      return [...files].sort((a, b) => displayPath(a).localeCompare(displayPath(b), "zh-CN", { numeric: true }));
+    }
+
+    async function processFiles() {
+      invoicePages = [];
+      printSheets = [];
+      pagesEl.innerHTML = '<div class="empty">导入后会在这里生成 A4 打印预览。</div>';
+      fileListEl.innerHTML = "";
+      pageCountEl.textContent = "0";
+      warnCountEl.textContent = "0";
+      printBtn.disabled = true;
+      downloadBtn.disabled = true;
 
       clearBtn.disabled = false;
       fileCountEl.textContent = invoiceFiles.length;
@@ -525,11 +565,29 @@
       }
 
       renderPrintPages(invoicePages);
+      scrollPreviewToEnd();
       printBtn.disabled = invoicePages.length === 0;
       downloadBtn.disabled = invoicePages.length === 0;
       statusEl.textContent = invoicePages.length
         ? `完成：${invoicePages.length} 页发票，${invoicePages.filter(page => page.single).length} 页自动单独打印。`
         : "没有可打印的发票页。";
+    }
+
+    function scrollPreviewToEnd() {
+      requestAnimationFrame(() => {
+        const lastSheet = pagesEl.querySelector(".sheet:last-child");
+        if (lastSheet) {
+          lastSheet.scrollIntoView({ block: "end", inline: "nearest" });
+        }
+      });
+    }
+
+    function fileKey(file) {
+      return [
+        displayPath(file),
+        file.size,
+        file.lastModified
+      ].join("|");
     }
 
     function appendFileRow(file, state) {
@@ -543,8 +601,12 @@
     }
 
     async function renderFile(file) {
-      if (extensionOf(file.name) === "pdf") {
+      const extension = extensionOf(file.name);
+      if (extension === "pdf") {
         return renderPdf(file);
+      }
+      if (extension === "ofd") {
+        return renderOfdFile(file);
       }
       return [await renderImage(file, displayPath(file))];
     }
@@ -570,6 +632,226 @@
       }
 
       return pages;
+    }
+
+    async function renderOfdFile(file) {
+      const ofd = loadOfdRenderer();
+      const documents = await parseOfd(file, ofd);
+      const pages = [];
+      const stage = createOffscreenStage();
+
+      try {
+        for (const document of documents) {
+          const pageDivs = ofd.renderOfd(OFD_RENDER_WIDTH, document);
+          for (const pageDiv of pageDivs) {
+            pageDiv.style.marginBottom = "0";
+            stage.append(pageDiv);
+            await waitForImages(pageDiv);
+            const canvas = await rasterizeOfdPage(pageDiv);
+
+            const url = canvas.toDataURL("image/png");
+            pages.push(makePage(url, canvas.width, canvas.height, `${displayPath(file)} 第 ${pages.length + 1} 页`));
+            pageDiv.remove();
+          }
+        }
+      } finally {
+        stage.remove();
+      }
+
+      return pages;
+    }
+
+    function loadOfdRenderer() {
+      if (!window.ofd || !window.ofd.parseOfdDocument || !window.ofd.renderOfd) {
+        throw new Error("OFD 解析库加载失败，请确认 vendor/ofd 文件夹和本页面放在一起");
+      }
+
+      return window.ofd;
+    }
+
+    function parseOfd(file, ofd) {
+      return new Promise((resolve, reject) => {
+        ofd.parseOfdDocument({
+          ofd: file,
+          success: documents => resolve(Array.isArray(documents) ? documents : [documents]),
+          fail: error => reject(new Error(error && error.message ? error.message : "OFD 解析失败"))
+        });
+      });
+    }
+
+    function createOffscreenStage() {
+      const stage = document.createElement("div");
+      stage.setAttribute("aria-hidden", "true");
+      stage.style.position = "fixed";
+      stage.style.left = "-10000px";
+      stage.style.top = "0";
+      stage.style.width = `${OFD_RENDER_WIDTH}px`;
+      stage.style.background = "#fff";
+      document.body.append(stage);
+      return stage;
+    }
+
+    async function waitForImages(root) {
+      const images = [...root.querySelectorAll("img")];
+      await Promise.all(images.map(image => {
+        if (image.complete && image.naturalWidth > 0) {
+          return Promise.resolve();
+        }
+        if (image.decode) {
+          return image.decode().catch(() => undefined);
+        }
+        return new Promise(resolve => {
+          image.onload = resolve;
+          image.onerror = resolve;
+        });
+      }));
+    }
+
+    async function rasterizeOfdPage(pageDiv) {
+      const pageRect = pageDiv.getBoundingClientRect();
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d");
+      canvas.width = Math.ceil(pageRect.width);
+      canvas.height = Math.ceil(pageRect.height);
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+
+      const drawables = collectOfdDrawables(pageDiv, pageRect);
+      for (const item of drawables) {
+        if (item.element instanceof SVGSVGElement) {
+          await drawSvgElement(context, item);
+        } else if (item.element instanceof HTMLImageElement) {
+          context.drawImage(item.element, item.x, item.y, item.width, item.height);
+        } else if (item.element instanceof HTMLCanvasElement) {
+          context.drawImage(item.element, item.x, item.y, item.width, item.height);
+        }
+      }
+
+      return canvas;
+    }
+
+    function collectOfdDrawables(root, pageRect) {
+      const drawables = [];
+      let order = 0;
+
+      function walk(element) {
+        for (const child of element.children) {
+          if (child instanceof SVGSVGElement) {
+            const item = makeSvgDrawable(child, pageRect, order++);
+            if (item) {
+              drawables.push(item);
+            }
+            continue;
+          }
+
+          if (child instanceof HTMLImageElement || child instanceof HTMLCanvasElement) {
+            const rect = child.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              drawables.push({
+                element: child,
+                x: rect.left - pageRect.left,
+                y: rect.top - pageRect.top,
+                width: rect.width,
+                height: rect.height,
+                zIndex: readZIndex(child),
+                order: order++
+              });
+            }
+            continue;
+          }
+
+          walk(child);
+        }
+      }
+
+      walk(root);
+      return drawables.sort((a, b) => a.zIndex - b.zIndex || a.order - b.order);
+    }
+
+    function makeSvgDrawable(svg, pageRect, order) {
+      const rect = svg.getBoundingClientRect();
+      let box = null;
+
+      try {
+        box = svg.getBBox();
+      } catch {
+        box = null;
+      }
+
+      if (!box || box.width <= 0 || box.height <= 0) {
+        if (rect.width <= 0 || rect.height <= 0) {
+          return null;
+        }
+        box = { x: 0, y: 0, width: rect.width, height: rect.height };
+      }
+
+      const padding = 4;
+      return {
+        element: svg,
+        x: rect.left - pageRect.left + box.x - padding,
+        y: rect.top - pageRect.top + box.y - padding,
+        width: box.width + padding * 2,
+        height: box.height + padding * 2,
+        viewBox: {
+          x: box.x - padding,
+          y: box.y - padding,
+          width: box.width + padding * 2,
+          height: box.height + padding * 2
+        },
+        zIndex: readZIndex(svg),
+        order
+      };
+    }
+
+    function readZIndex(element) {
+      const zIndex = Number.parseInt(getComputedStyle(element).zIndex, 10);
+      return Number.isFinite(zIndex) ? zIndex : 0;
+    }
+
+    async function drawSvgElement(context, item) {
+      const clone = item.element.cloneNode(true);
+      clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      clone.setAttribute("width", String(Math.ceil(item.width)));
+      clone.setAttribute("height", String(Math.ceil(item.height)));
+      clone.setAttribute(
+        "viewBox",
+        `${item.viewBox.x} ${item.viewBox.y} ${item.viewBox.width} ${item.viewBox.height}`
+      );
+      clone.style.position = "static";
+      clone.style.left = "0";
+      clone.style.top = "0";
+      clone.style.width = `${Math.ceil(item.width)}px`;
+      clone.style.height = `${Math.ceil(item.height)}px`;
+      cleanSvgForImage(clone);
+
+      const source = new XMLSerializer().serializeToString(clone);
+      const blob = new Blob([source], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+
+      try {
+        const image = await loadImage(url);
+        context.drawImage(image, item.x, item.y, item.width, item.height);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    function cleanSvgForImage(svg) {
+      for (const element of svg.querySelectorAll("*")) {
+        for (const attribute of [...element.attributes]) {
+          if (attribute.value === "undefined" || attribute.value === "null") {
+            element.removeAttribute(attribute.name);
+          }
+        }
+        if (element.getAttribute("style")) {
+          element.setAttribute(
+            "style",
+            element.getAttribute("style")
+              .replace(/font-weight:\s*undefined;?/g, "")
+              .replace(/z-index:\s*undefined;?/g, "")
+          );
+        }
+      }
     }
 
     async function renderImage(file, label) {
@@ -661,6 +943,7 @@
     }
 
     function reset() {
+      invoiceFiles = [];
       invoicePages = [];
       printSheets = [];
       fileInput.value = "";
